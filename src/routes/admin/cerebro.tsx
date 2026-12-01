@@ -1,10 +1,19 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
 import {
   Plus, ChevronRight, Trash2, Eye, EyeOff,
-  Save, Send, Clock, BookOpen, Upload, Search, Zap,
+  Save, Send, Clock, BookOpen, Upload, Search, Zap, Shield,
+  AlertTriangle, Loader2, CheckCircle2, Database,
 } from "lucide-react";
 import { AdminShell } from "@/components/admin/AdminShell";
+import { estimateTokens } from "@/lib/brainEngine";
+import {
+  loadPillars, savePillarDraft, publishPillar,
+  loadSituations, saveSituation, deleteSituation as deleteSituationApi,
+  loadFoundations, saveFoundationEntry, saveFoundationSubject,
+  publishVersion, migrateFromLocalStorage,
+  type Situation,
+} from "@/lib/brainClient";
 
 export const Route = createFileRoute("/admin/cerebro")({ component: CerebroPage });
 
@@ -13,12 +22,8 @@ const PILLARS = [
   { id: "fundamentos",   label: "Fundamentos",   icon: "📖", desc: "No que acredita — versículos, crenças, valores e princípios." },
   { id: "personalidade", label: "Personalidade", icon: "🧠", desc: "Como pensa, sente, age e se relaciona." },
   { id: "comunicacao",   label: "Comunicação",   icon: "💬", desc: "Como se expressa — tom, vocabulário e dinâmica conversacional." },
+  { id: "situacoes",     label: "Situações",     icon: "🛡️", desc: "Protocolos de crise e situações sensíveis (luto, abuso, suicídio, conflito)." },
 ];
-
-function estimateTokens(text: string): number {
-  if (!text) return 0;
-  return Math.ceil(text.replace(/\s+/g, " ").trim().length / 4);
-}
 
 type BibleEntry = {
   id: string; ref: string; text: string; context: string; tags: string; active: boolean;
@@ -604,7 +609,28 @@ function FundamentosModule() {
   const [newSubjectLabel, setNewSubjectLabel] = useState("");
   const [newSubjectSynonyms, setNewSubjectSynonyms] = useState("");
 
-  // Persiste automaticamente ao localStorage a cada mudança
+  const [dbSyncBanner, setDbSyncBanner] = useState<string | null>(null);
+
+  // Load from Supabase on mount, fallback to localStorage
+  useEffect(() => {
+    loadFoundations()
+      .then(({ entries: dbEntries, subjects: dbSubjects }) => {
+        if (dbEntries.length > 0) {
+          setEntries(dbEntries as BibleEntry[]);
+          setSubjects(dbSubjects.length > 0 ? dbSubjects as Subject[] : extractSubjectsFromVerses(dbEntries as BibleEntry[]));
+        }
+        // If DB is empty but localStorage has data, offer migration
+        const lsRaw = localStorage.getItem(LS_ENTRIES);
+        if (dbEntries.length === 0 && lsRaw) {
+          setDbSyncBanner("Dados locais detectados. Use o botão migrar para enviar ao banco.");
+        }
+      })
+      .catch(() => {
+        setDbSyncBanner("Banco de dados indisponível — usando dados locais.");
+      });
+  }, []);
+
+  // Auto-save to localStorage as fallback
   useEffect(() => {
     try { localStorage.setItem(LS_ENTRIES, JSON.stringify(entries)); } catch { /* ignore */ }
   }, [entries]);
@@ -612,6 +638,19 @@ function FundamentosModule() {
   useEffect(() => {
     try { localStorage.setItem(LS_SUBJECTS, JSON.stringify(subjects)); } catch { /* ignore */ }
   }, [subjects]);
+
+  async function saveEntryToDb(entry: BibleEntry) {
+    try {
+      await saveFoundationEntry(entry as unknown as Record<string, unknown>);
+    } catch { /* continue with localStorage */ }
+  }
+
+  async function _saveSubjectToDb(subject: Subject) {
+    try {
+      await saveFoundationSubject(subject as unknown as Record<string, unknown>);
+    } catch { /* continue with localStorage */ }
+  }
+  void _saveSubjectToDb; // available for future use when subject editing syncs to DB
 
   const essential = entries.filter(e => e.prioridade === "essencial" && e.active);
   const totalTokens = estimateTokens(entries.filter(e => e.active).map(e => `${e.ref}: ${e.text}`).join("\n"));
@@ -624,7 +663,9 @@ function FundamentosModule() {
 
   function add() {
     if (!form.ref.trim() || !form.text.trim()) return;
-    setEntries(e => [...e, { ...form, id: nextId(), active: true }]);
+    const newEntry: BibleEntry = { ...form, id: nextId(), active: true };
+    setEntries(e => [...e, newEntry]);
+    saveEntryToDb(newEntry);
     setForm(EMPTY_FORM); setShowForm(false);
   }
 
@@ -677,10 +718,22 @@ function FundamentosModule() {
     setBulkRaw(""); setBulkPreview([]); setShowBulk(false);
   }
 
-  function toggle(id: string) { setEntries(e => e.map(x => x.id === id ? { ...x, active: !x.active } : x)); }
+  function toggle(id: string) {
+    setEntries(e => {
+      const updated = e.map(x => x.id === id ? { ...x, active: !x.active } : x);
+      const changed = updated.find(x => x.id === id);
+      if (changed) saveEntryToDb(changed);
+      return updated;
+    });
+  }
   function togglePrioridade(id: string) {
-    setEntries(e => e.map(x => x.id === id
-      ? { ...x, prioridade: x.prioridade === "essencial" ? "contextual" : "essencial" } : x));
+    setEntries(e => {
+      const updated = e.map(x => x.id === id
+        ? { ...x, prioridade: x.prioridade === "essencial" ? "contextual" as const : "essencial" as const } : x);
+      const changed = updated.find(x => x.id === id);
+      if (changed) saveEntryToDb(changed);
+      return updated;
+    });
   }
   function remove(id: string) { if (!confirm("Remover versículo?")) return; setEntries(e => e.filter(x => x.id !== id)); }
 
@@ -714,6 +767,11 @@ function FundamentosModule() {
 
   return (
     <div className="cerebro-module">
+      {dbSyncBanner && (
+        <div className="admin-alert admin-alert--warn" style={{ marginBottom: 16, fontSize: 13 }}>
+          <AlertTriangle size={13} /> {dbSyncBanner}
+        </div>
+      )}
       <div className="cerebro-module-header">
         <h3 className="cerebro-module-title">📖 Fundamentos</h3>
         <div style={{ display: "flex", gap: 8 }}>
@@ -1110,25 +1168,71 @@ function MarkdownDocEditor({ pillarId, title, description }: { pillarId: string;
   const [publishedAt, setPublishedAt] = useState<string | null>(() => {
     try { return localStorage.getItem(lsPublishedAt); } catch { return null; }
   });
+  const [saving, setSaving] = useState(false);
+  const [dbStatus, setDbStatus] = useState<"idle" | "synced" | "error">("idle");
+
+  // Load from Supabase on mount
+  useEffect(() => {
+    loadPillars()
+      .then(pillars => {
+        const p = pillars.find(x => x.id === pillarId);
+        if (p) {
+          if (p.draft && !localStorage.getItem(lsDraft)) {
+            setDraft(p.draft);
+            try { localStorage.setItem(lsDraft, p.draft); } catch { /* ignore */ }
+          }
+          if (p.published) {
+            setPublished(p.published);
+            setPublishedAt(p.publishedAt);
+            try {
+              localStorage.setItem(lsPublished, p.published);
+              if (p.publishedAt) localStorage.setItem(lsPublishedAt, p.publishedAt);
+            } catch { /* ignore */ }
+          }
+        }
+      })
+      .catch(() => { /* use localStorage */ });
+  }, [pillarId]);
 
   const tokens = estimateTokens(draft);
   const publishedTokens = estimateTokens(published ?? "");
   const isDirty = draft !== (published ?? "");
 
-  function handleDraftChange(value: string) {
+  async function handleDraftChange(value: string) {
     setDraft(value);
     try { localStorage.setItem(lsDraft, value); } catch { /* ignore */ }
+    // Debounce save to Supabase
+    try {
+      await savePillarDraft(pillarId, value);
+      setDbStatus("synced");
+    } catch { setDbStatus("error"); }
   }
 
-  function publish() {
+  async function publish() {
     if (!draft.trim()) return;
+    setSaving(true);
     const now = new Date().toISOString();
-    setPublished(draft);
-    setPublishedAt(now);
     try {
-      localStorage.setItem(lsPublished, draft);
-      localStorage.setItem(lsPublishedAt, now);
-    } catch { /* ignore */ }
+      await publishPillar(pillarId, draft);
+      setPublished(draft);
+      setPublishedAt(now);
+      setDbStatus("synced");
+      try {
+        localStorage.setItem(lsPublished, draft);
+        localStorage.setItem(lsPublishedAt, now);
+      } catch { /* ignore */ }
+    } catch {
+      // Fallback: save locally
+      setPublished(draft);
+      setPublishedAt(now);
+      setDbStatus("error");
+      try {
+        localStorage.setItem(lsPublished, draft);
+        localStorage.setItem(lsPublishedAt, now);
+      } catch { /* ignore */ }
+    } finally {
+      setSaving(false);
+    }
   }
 
   return (
@@ -1136,6 +1240,8 @@ function MarkdownDocEditor({ pillarId, title, description }: { pillarId: string;
       <div className="cerebro-module-header">
         <h3 className="cerebro-module-title">{title}</h3>
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          {dbStatus === "synced" && <span title="Sincronizado com o banco"><CheckCircle2 size={14} style={{ color: "#16a34a" }} /></span>}
+          {dbStatus === "error" && <span title="Falha ao sincronizar — salvo localmente"><AlertTriangle size={14} style={{ color: "#b45309" }} /></span>}
           <span className="cerebro-token-badge"><Zap size={12} /> ~{tokens.toLocaleString()} tokens</span>
           <span className={`cerebro-tag ${published ? "cerebro-tag--live" : "cerebro-tag--draft"}`}>
             {published ? "Publicado" : "Rascunho"}
@@ -1160,27 +1266,268 @@ function MarkdownDocEditor({ pillarId, title, description }: { pillarId: string;
         <div style={{ fontSize: 12, color: isDirty ? "#b45309" : "var(--admin-muted)" }}>
           {isDirty ? "⚠ Alterações não publicadas" : "✓ Em sincronia com produção"}
         </div>
-        <button className="admin-btn-primary" onClick={publish} disabled={!draft.trim() || !isDirty}>
-          <Send size={14} /> Publicar
+        <button className="admin-btn-primary" onClick={publish} disabled={!draft.trim() || !isDirty || saving}>
+          {saving ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <Send size={14} />}
+          {saving ? "Publicando…" : "Publicar"}
         </button>
       </div>
-      <div className="admin-alert admin-alert--info" style={{ marginTop: 16, fontSize: 12 }}>
-        <Zap size={13} /> Brain Engine: após publicar, o contexto permanente será recompilado. Integre o banco de dados para persistência real.
-      </div>
+      {dbStatus === "error" && (
+        <div className="admin-alert admin-alert--warn" style={{ marginTop: 12, fontSize: 12 }}>
+          <AlertTriangle size={13} /> Banco indisponível — rascunho salvo localmente. Publique novamente quando a conexão for restaurada.
+        </div>
+      )}
     </div>
   );
 }
 
+// =============================================================================
+// SituacoesModule
+// =============================================================================
+
+const SITUATION_TEMPLATE = `## Protocolo: Nova Situação\n\n1. **Primeira reação** — ...\n2. **Como acompanhar** — ...\n3. **Fundamento sugerido** — ...\n4. **Tom** — ...`;
+
+function SituacoesModule() {
+  const [situations, setSituations] = useState<Situation[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<Situation | null>(null);
+  const [showForm, setShowForm] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [deleting, setDeleting] = useState<string | null>(null);
+
+  const loadData = useCallback(() => {
+    setLoading(true);
+    loadSituations()
+      .then(data => { setSituations(data); setLoading(false); })
+      .catch(err => { setError(err.message); setLoading(false); });
+  }, []);
+
+  useEffect(() => { loadData(); }, [loadData]);
+
+  function startNew() {
+    setEditing({
+      id: `sit_${Date.now()}`,
+      label: "",
+      description: "",
+      triggers: [],
+      protocol: SITUATION_TEMPLATE,
+      priority: "contextual",
+      active: true,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+    setShowForm(true);
+  }
+
+  async function handleSave() {
+    if (!editing || !editing.label.trim() || !editing.protocol.trim()) return;
+    setSaving(true);
+    try {
+      await saveSituation(editing);
+      setSituations(ss => {
+        const idx = ss.findIndex(s => s.id === editing.id);
+        if (idx >= 0) return ss.map(s => s.id === editing.id ? editing : s);
+        return [...ss, editing];
+      });
+      setEditing(null);
+      setShowForm(false);
+    } catch (err) {
+      alert(`Erro ao salvar: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleDelete(id: string) {
+    if (!confirm("Remover situação? Esta ação não pode ser desfeita.")) return;
+    setDeleting(id);
+    try {
+      await deleteSituationApi(id);
+      setSituations(ss => ss.filter(s => s.id !== id));
+    } catch (err) {
+      alert(`Erro ao remover: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setDeleting(null);
+    }
+  }
+
+  const priorityColor = (p: string) =>
+    p === "essencial" ? { bg: "#FFF7ED", border: "#FED7AA", color: "#9A3412" }
+    : p === "contextual" ? { bg: "#F0FDF4", border: "#BBF7D0", color: "#15803d" }
+    : { bg: "#F7F3EF", border: "#E2D9CC", color: "#6B5744" };
+
+  return (
+    <div className="cerebro-module">
+      <div className="cerebro-module-header">
+        <h3 className="cerebro-module-title">🛡️ Situações</h3>
+        <button className="admin-btn-sm" onClick={startNew}>
+          <Plus size={14} /> Nova situação
+        </button>
+      </div>
+      <p className="cerebro-pillar-desc">Protocolos de resposta para situações sensíveis. Ativados automaticamente quando detectados na mensagem do usuário.</p>
+
+      <div className="admin-alert admin-alert--info" style={{ marginBottom: 16, fontSize: 12 }}>
+        <Shield size={13} />
+        CVV: 188 · SAMU: 192 · Disque 100 — Estes números de emergência são fixos no código e nunca podem ser alterados por nenhuma configuração.
+      </div>
+
+      {error && <div className="admin-alert admin-alert--error" style={{ marginBottom: 16 }}>{error}</div>}
+
+      {showForm && editing && (
+        <div className="cerebro-form" style={{ marginBottom: 24 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+            <div className="afield">
+              <label className="afield-label">Nome da situação *</label>
+              <input className="afield-input" placeholder="ex: Luto e Perda"
+                value={editing.label}
+                onChange={e => setEditing(s => s ? { ...s, label: e.target.value } : s)} />
+            </div>
+            <div className="afield">
+              <label className="afield-label">Prioridade</label>
+              <select className="afield-select" value={editing.priority}
+                onChange={e => setEditing(s => s ? { ...s, priority: e.target.value as Situation["priority"] } : s)}>
+                <option value="essencial">Essencial</option>
+                <option value="contextual">Contextual</option>
+                <option value="complementar">Complementar</option>
+              </select>
+            </div>
+          </div>
+          <div className="afield">
+            <label className="afield-label">Descrição breve</label>
+            <input className="afield-input" placeholder="Descreva em uma frase o contexto desta situação"
+              value={editing.description}
+              onChange={e => setEditing(s => s ? { ...s, description: e.target.value } : s)} />
+          </div>
+          <div className="afield">
+            <label className="afield-label">Gatilhos (palavras-chave, separadas por vírgula)</label>
+            <input className="afield-input" placeholder="ex: luto, perdi, faleceu, morreu"
+              value={editing.triggers.join(", ")}
+              onChange={e => setEditing(s => s ? { ...s, triggers: e.target.value.split(",").map(t => t.trim()).filter(Boolean) } : s)} />
+          </div>
+          <div className="afield">
+            <label className="afield-label">Protocolo (Markdown) *</label>
+            <textarea className="afield-textarea cerebro-doc-editor" rows={16}
+              value={editing.protocol}
+              onChange={e => setEditing(s => s ? { ...s, protocol: e.target.value } : s)} />
+          </div>
+          <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+            <input type="checkbox" id="sit-active" checked={editing.active}
+              onChange={e => setEditing(s => s ? { ...s, active: e.target.checked } : s)} />
+            <label htmlFor="sit-active" style={{ fontSize: 14 }}>Situação ativa</label>
+          </div>
+          <div className="cerebro-form-actions" style={{ marginTop: 12 }}>
+            <button className="admin-btn-ghost" onClick={() => { setShowForm(false); setEditing(null); }}>Cancelar</button>
+            <button className="admin-btn-primary" onClick={handleSave}
+              disabled={saving || !editing.label.trim() || !editing.protocol.trim()}>
+              {saving ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <Save size={14} />}
+              {saving ? "Salvando…" : "Salvar situação"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {loading ? (
+        <div style={{ display: "flex", justifyContent: "center", padding: 40 }}>
+          <Loader2 size={24} style={{ animation: "spin 1s linear infinite", color: "var(--admin-muted)" }} />
+        </div>
+      ) : (
+        <div className="cerebro-entries">
+          {situations.map(s => {
+            const { bg, border, color } = priorityColor(s.priority);
+            return (
+              <div key={s.id} className={`cerebro-entry${!s.active ? " cerebro-entry--off" : ""}`}
+                style={{ borderLeft: `3px solid ${border}` }}>
+                <div className="cerebro-entry-top">
+                  <div className="cerebro-entry-meta" style={{ flexWrap: "wrap", gap: 4 }}>
+                    <span style={{ fontWeight: 800, fontSize: 14 }}>{s.label}</span>
+                    <span style={{ fontSize: 11, padding: "3px 8px", borderRadius: 999, background: bg, color, border: `1px solid ${border}` }}>
+                      {s.priority}
+                    </span>
+                    {!s.active && <span className="cerebro-tag cerebro-tag--off">inativa</span>}
+                  </div>
+                  <div className="cerebro-entry-actions">
+                    <button className="icon-btn-sm" title="Editar" onClick={() => { setEditing({ ...s }); setShowForm(true); }}>
+                      <Zap size={14} />
+                    </button>
+                    <button className="icon-btn-sm icon-btn-sm--danger" title="Remover"
+                      disabled={deleting === s.id}
+                      onClick={() => handleDelete(s.id)}>
+                      {deleting === s.id ? <Loader2 size={14} style={{ animation: "spin 1s linear infinite" }} /> : <Trash2 size={14} />}
+                    </button>
+                  </div>
+                </div>
+                {s.description && <p style={{ fontSize: 13, color: "var(--admin-muted)", marginTop: 6 }}>{s.description}</p>}
+                {s.triggers.length > 0 && (
+                  <div style={{ marginTop: 8, display: "flex", gap: 4, flexWrap: "wrap" }}>
+                    {s.triggers.map(t => <span key={t} className="admin-tag-pill">🔍 {t}</span>)}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {situations.length === 0 && !loading && (
+            <p className="admin-empty">Nenhuma situação cadastrada. Os protocolos padrão serão carregados após rodar a migration.</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// =============================================================================
+// CerebroPage
+// =============================================================================
+
 function CerebroPage() {
   const [activePillar, setActivePillar] = useState<string>("identidade");
   const [publishLoading, setPublishLoading] = useState(false);
-  const [version] = useState("0.1-rascunho");
+  const [publishResult, setPublishResult] = useState<string | null>(null);
+  const [migrating, setMigrating] = useState(false);
 
   async function publishAll() {
     setPublishLoading(true);
-    await new Promise(r => setTimeout(r, 1200));
-    alert("Publicação simulada. Conecte o banco de dados para publicação real.");
-    setPublishLoading(false);
+    setPublishResult(null);
+    try {
+      // Build snapshot from current Supabase state
+      const [pillarsData, situationsData] = await Promise.all([
+        loadPillars(),
+        loadSituations(),
+      ]);
+
+      const pillarsSnapshot: Record<string, unknown> = {};
+      for (const p of pillarsData) {
+        pillarsSnapshot[p.id] = { draft: p.draft, published: p.published, publishedAt: p.publishedAt };
+      }
+
+      const now = new Date();
+      const tag = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, "0")}.${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
+
+      const publishedCount = pillarsData.filter(p => p.published).length;
+      const description = `${publishedCount} pilar(es) publicado(s) · ${situationsData.filter(s => s.active).length} situações ativas`;
+
+      const version = await publishVersion(tag, description, { pillars: pillarsSnapshot, situations: situationsData });
+      setPublishResult(`Versão ${version.tag} publicada com sucesso.`);
+    } catch (err) {
+      setPublishResult(`Erro: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setPublishLoading(false);
+    }
+  }
+
+  async function handleMigrate() {
+    if (!confirm("Migrar dados locais para o banco de dados?\n\nOs dados existentes no banco NÃO serão sobrescritos se já houver dados lá.")) return;
+    setMigrating(true);
+    try {
+      const { migrated, skipped } = await migrateFromLocalStorage();
+      const msg = [`Migração concluída.`];
+      if (migrated.length > 0) msg.push(`Migrado: ${migrated.join(", ")}`);
+      if (skipped.length > 0) msg.push(`Ignorado: ${skipped.join(", ")}`);
+      alert(msg.join("\n"));
+    } catch (err) {
+      alert(`Erro na migração: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setMigrating(false);
+    }
   }
 
   const pillar = PILLARS.find(p => p.id === activePillar)!;
@@ -1191,15 +1538,29 @@ function CerebroPage() {
         <div className="admin-page-header">
           <div>
             <h1 className="admin-page-title">Cérebro</h1>
-            <p className="admin-page-sub">Brain Engine · Versão <strong>{version}</strong></p>
+            <p className="admin-page-sub">Brain Engine · 5 pilares</p>
           </div>
           <div style={{ display: "flex", gap: 10 }}>
-            <button className="admin-btn-ghost"><Clock size={15} /> Histórico</button>
+            <button className="admin-btn-ghost" onClick={handleMigrate} disabled={migrating} title="Migrar dados locais para o banco">
+              {migrating ? <Loader2 size={15} style={{ animation: "spin 1s linear infinite" }} /> : <Database size={15} />}
+              {migrating ? "Migrando…" : "Migrar dados"}
+            </button>
+            <button className="admin-btn-ghost" onClick={() => window.location.href = "/admin/versoes"}>
+              <Clock size={15} /> Histórico
+            </button>
             <button className="admin-btn-primary" onClick={publishAll} disabled={publishLoading}>
-              <Send size={15} /> {publishLoading ? "Compilando…" : "Publicar versão"}
+              {publishLoading ? <Loader2 size={15} style={{ animation: "spin 1s linear infinite" }} /> : <Send size={15} />}
+              {publishLoading ? "Compilando…" : "Publicar versão"}
             </button>
           </div>
         </div>
+
+        {publishResult && (
+          <div className={`admin-alert ${publishResult.startsWith("Erro") ? "admin-alert--error" : "admin-alert--success"}`}
+            style={{ marginBottom: 16 }}>
+            {publishResult}
+          </div>
+        )}
 
         <div className="cerebro-layout">
           <nav className="cerebro-nav">
@@ -1217,6 +1578,8 @@ function CerebroPage() {
           <div className="cerebro-editor">
             {activePillar === "fundamentos" ? (
               <FundamentosModule />
+            ) : activePillar === "situacoes" ? (
+              <SituacoesModule />
             ) : (
               <MarkdownDocEditor
                 pillarId={activePillar}

@@ -1,6 +1,8 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useState } from "react";
 import { Lock, Eye, EyeOff } from "lucide-react";
+import { supabase } from "@/lib/supabase";
+import { checkAdminRole } from "@/lib/brainClient";
 
 export const Route = createFileRoute("/admin/")({ component: AdminLogin });
 
@@ -16,15 +18,33 @@ function AdminLogin() {
     e.preventDefault();
     setError("");
     setLoading(true);
-    await new Promise(r => setTimeout(r, 800));
-    // TODO: substituir por autenticação real via Supabase Auth com role admin
-    if (email === "admin@ovelha.app" && pass === "admin123") {
-      sessionStorage.setItem("admin_auth", "true");
+
+    try {
+      const { data, error: authError } = await supabase.auth.signInWithPassword({
+        email,
+        password: pass,
+      });
+
+      if (authError || !data.user) {
+        setError("Credenciais inválidas.");
+        setLoading(false);
+        return;
+      }
+
+      const isAdmin = await checkAdminRole();
+      if (!isAdmin) {
+        await supabase.auth.signOut();
+        setError("Acesso negado. Esta conta não possui permissão administrativa.");
+        setLoading(false);
+        return;
+      }
+
       navigate({ to: "/admin/dashboard" });
-    } else {
-      setError("Credenciais inválidas.");
+    } catch {
+      setError("Erro ao verificar credenciais. Tente novamente.");
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   }
 
   return (
@@ -45,7 +65,7 @@ function AdminLogin() {
               type="email"
               value={email}
               onChange={e => setEmail(e.target.value)}
-              placeholder="admin@ovelha.app"
+              placeholder="seu@email.com"
               required
               autoComplete="email"
             />
@@ -72,10 +92,6 @@ function AdminLogin() {
             {loading ? "Verificando..." : "Entrar"}
           </button>
         </form>
-
-        <p className="admin-login-note">
-          ⚠️ Credenciais de acesso provisórias. Configurar autenticação real via Supabase Auth.
-        </p>
       </div>
     </div>
   );
